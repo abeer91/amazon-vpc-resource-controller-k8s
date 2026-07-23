@@ -133,6 +133,25 @@ var _ = Describe("Branch ENI Pods", func() {
 			})
 		})
 
+		Context("when a branch ENI pod is created", func() {
+			It("should have connection tracking configuration matching the primary ENI", func() {
+				sgpWrapper.CreateSecurityGroupPolicy(frameWork.K8sClient, ctx, securityGroupPolicy)
+				pod = podWrapper.CreateAndWaitForPodToStart(frameWork.PodManager, ctx, pod)
+				verify.VerifyNetworkingOfPodUsingENI(*pod, securityGroups)
+
+				var podNode *v1.Node
+				for i := range nodeList.Items {
+					if nodeList.Items[i].Name == pod.Spec.NodeName {
+						podNode = &nodeList.Items[i]
+						break
+					}
+				}
+				Expect(podNode).NotTo(BeNil())
+				instanceID := frameWork.NodeManager.GetInstanceID(podNode)
+				verify.VerifyConnectionTrackingOfBranchENI(*pod, instanceID)
+			})
+		})
+
 		Context("when a pod in default namespace is created", func() {
 			BeforeEach(func() {
 				namespace = "default"
@@ -451,7 +470,7 @@ var _ = Describe("Branch ENI Pods", func() {
 
 						firstPod := podTemplate.DeepCopy()
 						By("creating a Pod on the un-managed node and verifying it fails")
-						_, err = frameWork.PodManager.CreateAndWaitTillPodIsRunning(ctx, firstPod, utils.ResourceCreationTimeout)
+						_, err = frameWork.PodManager.CreateAndWaitTillPodIsRunning(ctx, firstPod, utils.ResourceOperationTimeout)
 						Expect(err).To(HaveOccurred())
 
 						By("deleting the pod")
@@ -471,7 +490,7 @@ var _ = Describe("Branch ENI Pods", func() {
 
 						By("creating the Pod on now managed node and verify it runs")
 						secondPod := podTemplate.DeepCopy()
-						secondPod, err = frameWork.PodManager.CreateAndWaitTillPodIsRunning(ctx, secondPod, utils.ResourceCreationTimeout)
+						secondPod, err = frameWork.PodManager.CreateAndWaitTillPodIsRunning(ctx, secondPod, utils.ResourceOperationTimeout)
 						Expect(err).ToNot(HaveOccurred())
 
 						verify.VerifyNetworkingOfPodUsingENI(*secondPod, []string{securityGroupID1})

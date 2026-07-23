@@ -101,6 +101,8 @@ type TrunkENI interface {
 	Reconcile(pods []v1.Pod) bool
 	// PushENIsToFrontOfDeleteQueue pushes the eni network interfaces to the front of the delete queue
 	PushENIsToFrontOfDeleteQueue(*v1.Pod, []*ENIDetails)
+	// DeleteAllBranchENIs deletes all the branch ENI associated with the trunk and also clears the cool down queue
+	DeleteAllBranchENIs()
 	// Introspect returns the state of the Trunk ENI
 	Introspect() IntrospectResponse
 }
@@ -125,6 +127,27 @@ type trunkENI struct {
 	deleteQueue []*ENIDetails
 	// nodeName tag is the tag added to trunk and branch ENIs created on the node
 	nodeIDTag []ec2types.Tag
+}
+
+// getConnectionTrackingSpec builds a ConnectionTrackingSpecificationRequest from the
+// primary ENI's cached settings. Returns nil if no settings are configured.
+func (t *trunkENI) getConnectionTrackingSpec() *ec2types.ConnectionTrackingSpecificationRequest {
+	instanceId := t.instance.InstanceID()
+	tcpEstablishedTimeout, udpStreamTimeout, udpTimeout := t.instance.GetConnectionTrackingSpec()
+
+	if tcpEstablishedTimeout != nil || udpStreamTimeout != nil || udpTimeout != nil {
+		t.log.Info("using connection tracking settings from primary ENI",
+			"instanceID", instanceId,
+			"tcpEstablishedTimeout", tcpEstablishedTimeout,
+			"udpStreamTimeout", udpStreamTimeout,
+			"udpTimeout", udpTimeout)
+		return &ec2types.ConnectionTrackingSpecificationRequest{
+			TcpEstablishedTimeout: tcpEstablishedTimeout,
+			UdpStreamTimeout:      udpStreamTimeout,
+			UdpTimeout:            udpTimeout,
+		}
+	}
+	return nil
 }
 
 // PodENI is a json convertible structure that stores the Branch ENI details that can be
@@ -235,9 +258,9 @@ func (t *trunkENI) InitTrunk(instance ec2.EC2Instance, podList []v1.Pod) error {
 			log.Error(err, "failed to find free device index")
 			return err
 		}
-
+		// Trunk ENI doesn't need to have security group timeout as applied on primary ENI or branch ENIs as it is not a endpoint used in connection
 		trunk, err := t.ec2ApiHelper.CreateAndAttachNetworkInterface(&instanceID, aws.String(t.instance.SubnetID()),
-			t.instance.CurrentInstanceSecurityGroups(), t.nodeIDTag, &freeIndex, &TrunkEniDescription, &InterfaceTypeTrunk, nil)
+			t.instance.CurrentInstanceSecurityGroups(), t.nodeIDTag, &freeIndex, &TrunkEniDescription, &InterfaceTypeTrunk, nil, nil)
 		if err != nil {
 			trunkENIOperationsErrCount.WithLabelValues("create_trunk_eni").Inc()
 			return err
@@ -399,6 +422,8 @@ func (t *trunkENI) CreateAndAssociateBranchENIs(pod *v1.Pod, securityGroups []st
 		securityGroups = t.instance.CurrentInstanceSecurityGroups()
 	}
 
+	connectionTrackingSpec := t.getConnectionTrackingSpec()
+
 	var newENIs []*ENIDetails
 	var err error
 	var nwInterface *ec2types.NetworkInterface
@@ -428,7 +453,7 @@ func (t *trunkENI) CreateAndAssociateBranchENIs(pod *v1.Pod, securityGroups []st
 		tags = append(tags, t.nodeIDTag...)
 		// Create Branch ENI
 		nwInterface, err = t.ec2ApiHelper.CreateNetworkInterface(&BranchEniDescription,
-			aws.String(t.instance.SubnetID()), securityGroups, tags, nil, nil)
+			aws.String(t.instance.SubnetID()), securityGroups, tags, nil, nil, connectionTrackingSpec)
 		if err != nil {
 			err = fmt.Errorf("creating network interface, %w", err)
 			t.freeVlanId(vlanID)
@@ -477,6 +502,31 @@ func (t *trunkENI) CreateAndAssociateBranchENIs(pod *v1.Pod, securityGroups []st
 		"security group used", securityGroups)
 
 	return newENIs, nil
+}
+
+// DeleteAllBranchENIs deletes all the branch ENIs associated with the trunk and all the ENIs present in the cool down
+// queue, this is the last API call to the the Trunk ENI before it is removed from cache
+func (t *trunkENI) DeleteAllBranchENIs() {
+	// Delete all the branch used by the pod on this trunk ENI
+	// Since after this call, the trunk will be removed from cache. No need to clean up its branch map
+	for _, podENIs := range t.uidToBranchENIMap {
+		for _, eni := range podENIs {
+			err := t.deleteENI(eni)
+			if err != nil {
+				// Just log, if the ENI still exists it can be removed by the dangling ENI cleaner routine
+				t.log.Error(err, "failed to delete eni", "eni id", eni.ID)
+			}
+		}
+	}
+
+	// Delete all the branch ENI present in the cool down queue
+	for _, eni := range t.deleteQueue {
+		err := t.deleteENI(eni)
+		if err != nil {
+			// Just log, if the ENI still exists it can be removed by the dangling ENI cleaner routine
+			t.log.Error(err, "failed to delete eni", "eni id", eni.ID)
+		}
+	}
 }
 
 // DeleteBranchNetworkInterface deletes the branch network interface and returns an error in case of failure to delete
