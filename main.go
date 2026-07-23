@@ -60,6 +60,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -251,7 +252,7 @@ func main() {
 		LeaderElectionID:           config.LeaderElectionKey,
 		LeaderElectionNamespace:    config.LeaderElectionNamespace,
 		LeaderElectionResourceLock: resourcelock.LeasesResourceLock,
-		HealthProbeBindAddress:     ":61779", // the liveness endpoint is default to "/healthz"
+		HealthProbeBindAddress:     ":61779", // liveness: /healthz, readiness: /readyz
 		// ConfigMaps  - WATCH only the ConfigMap that VPC RC consumes
 		// Deployments - WATCH only the old VPC Controller deployment
 		// Daemonsets  - WATCH only the VPC CNI
@@ -467,6 +468,22 @@ func main() {
 			controllerConditions, ctrl.Log.WithName("annotation validating webhook"), admission.NewDecoder(mgr.GetScheme()), healthzHandler)
 		webhookServer.Register("/validate-v1-pod", &webhook.Admission{
 			Handler: annotationValidator})
+
+		// Ensure the SecurityGroupPolicy informer exists before manager start so
+		// readiness can gate on its watch-cache sync independently of the slower
+		// controller/node initialization path.
+		if _, err := mgr.GetCache().GetInformer(ctx, &vpcresourcesv1beta1.SecurityGroupPolicy{}); err != nil {
+			setupLog.Error(err, "unable to create SecurityGroupPolicy informer for webhook readiness")
+			os.Exit(1)
+		}
+		healthzHandler.AddReadyzCheckers(map[string]healthz.Checker{
+			"ready-sgp-cache": rcHealthz.CacheSyncedChecker(
+				"SecurityGroupPolicy",
+				rcHealthz.ObjectInformerProvider(mgr.GetCache(), &vpcresourcesv1beta1.SecurityGroupPolicy{}),
+				ctrl.Log.WithName("readyz").WithName("sgp-cache"),
+			),
+			"ready-webhook-server": webhookServer.StartedChecker(),
+		})
 		featureGauge.Set(float64(1))
 	}
 
@@ -489,9 +506,9 @@ func main() {
 	// Enabled each controllers' health check and aggregate them to endpoint /healthz
 	// curl localhost:61779/healthz?verbose can list all controllers' healthy status
 	err = healthzHandler.AddControllersHealthStatusChecksToManager(mgr)
-	setupLog.Info("adding health check for controllers")
+	setupLog.Info("adding health and readiness checks for controllers")
 	if err != nil {
-		setupLog.Error(err, "unable add health check to all controllers")
+		setupLog.Error(err, "unable add health/readiness checks")
 		os.Exit(1)
 	}
 
