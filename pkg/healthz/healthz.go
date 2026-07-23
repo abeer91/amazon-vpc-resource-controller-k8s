@@ -25,7 +25,8 @@ import (
 )
 
 type HealthzHandler struct {
-	CheckersMap map[string]healthz.Checker
+	CheckersMap       map[string]healthz.Checker
+	ReadyzCheckersMap map[string]healthz.Checker
 }
 
 var (
@@ -35,7 +36,8 @@ var (
 func NewHealthzHandler(timeout int) *HealthzHandler {
 	HealthzTimeout = time.Duration(timeout)
 	return &HealthzHandler{
-		CheckersMap: make(map[string]healthz.Checker),
+		CheckersMap:       make(map[string]healthz.Checker),
+		ReadyzCheckersMap: make(map[string]healthz.Checker),
 	}
 }
 
@@ -52,15 +54,30 @@ func (hh *HealthzHandler) AddControllersHealthCheckers(controllerCheckers map[st
 	}
 }
 
-func (hh *HealthzHandler) AddControllersHealthStatusChecksToManager(mgr manager.Manager) error {
-	if len(hh.CheckersMap) > 0 {
-		return hh.checkControllersHealthStatus(mgr, hh.CheckersMap)
-	} else {
-		return errors.New("couldn't find any controller's check to add for healthz endpoint")
+func (hh *HealthzHandler) AddReadyzChecker(name string, check healthz.Checker) {
+	if _, ok := hh.ReadyzCheckersMap[name]; !ok {
+		hh.ReadyzCheckersMap[name] = check
 	}
 }
 
-func (hh *HealthzHandler) checkControllersHealthStatus(mgr manager.Manager, checkers map[string]healthz.Checker) error {
+func (hh *HealthzHandler) AddReadyzCheckers(checkers map[string]healthz.Checker) {
+	for key, value := range checkers {
+		hh.AddReadyzChecker(key, value)
+	}
+}
+
+func (hh *HealthzHandler) AddControllersHealthStatusChecksToManager(mgr manager.Manager) error {
+	if len(hh.CheckersMap) > 0 {
+		if err := hh.addHealthzChecks(mgr, hh.CheckersMap); err != nil {
+			return err
+		}
+	} else {
+		return errors.New("couldn't find any controller's check to add for healthz endpoint")
+	}
+	return hh.addReadyzChecks(mgr, hh.ReadyzCheckersMap)
+}
+
+func (hh *HealthzHandler) addHealthzChecks(mgr manager.Manager, checkers map[string]healthz.Checker) error {
 	var err error
 	for name, check := range checkers {
 		err = mgr.AddHealthzCheck(name, check)
@@ -70,6 +87,17 @@ func (hh *HealthzHandler) checkControllersHealthStatus(mgr manager.Manager, chec
 		}
 	}
 	return err
+}
+
+func (hh *HealthzHandler) addReadyzChecks(mgr manager.Manager, checkers map[string]healthz.Checker) error {
+	for name, check := range checkers {
+		if err := mgr.AddReadyzCheck(name, check); err != nil {
+			fmt.Printf("Added Readyz check for %s with error %v\n", name, err)
+			return err
+		}
+		fmt.Printf("Added Readyz check for %s with error %v\n", name, nil)
+	}
+	return nil
 }
 
 func SimplePing(controllerName string, log logr.Logger) healthz.Checker {

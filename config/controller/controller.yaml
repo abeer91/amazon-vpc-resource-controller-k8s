@@ -53,6 +53,15 @@ spec:
           initialDelaySeconds: 30
           timeoutSeconds: 30
           periodSeconds: 30
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /readyz
+            port: 61779
+            scheme: HTTP
+          initialDelaySeconds: 1
+          timeoutSeconds: 5
+          periodSeconds: 5
         ports:
           - containerPort: 9443
             name: webhook-server
